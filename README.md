@@ -1,4 +1,4 @@
-# FPS Counter (Quest, Beat Saber 1.40.8)
+# FPS Qounter (Quest, Beat Saber 1.40.8)
 
 Shows your FPS in game, colored by how close you are to your target. Quest port of FPS Counter by Steven / ErisApps (MIT).
 
