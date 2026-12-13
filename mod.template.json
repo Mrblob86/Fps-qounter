@@ -1,6 +1,6 @@
 {
   "_QPVersion": "1.0.0",
-  "name": "FPSCounter",
+  "name": "FPS Qounter",
   "id": "FPSCounter",
   "author": "Steven (ErisApps) (Quest port)",
   "version": "${version}",
