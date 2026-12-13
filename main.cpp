@@ -18,6 +18,13 @@
 #include "HMUI/ViewController.hpp"
 #include "TMPro/TextAlignmentOptions.hpp"
 #include "UnityEngine/Color.hpp"
+#include "UnityEngine/Material.hpp"
+#include "UnityEngine/Rect.hpp"
+#include "UnityEngine/Resources.hpp"
+#include "UnityEngine/Sprite.hpp"
+#include "UnityEngine/Texture2D.hpp"
+#include "UnityEngine/UI/Image.hpp"
+#include "VRUIControls/VRGraphicRaycaster.hpp"
 #include "UnityEngine/GameObject.hpp"
 #include "UnityEngine/Object.hpp"
 #include "UnityEngine/Time.hpp"
@@ -35,7 +42,7 @@ static constexpr auto logger = Paper::ConstLoggerContext("FPSCounter");
 // ---- config ----
 static const char* cfgDir = "/sdcard/ModData/com.beatgames.beatsaber/Configs";
 static const char* cfgFile = "/sdcard/ModData/com.beatgames.beatsaber/Configs/FPSCounter.txt";
-static bool enabled = true, useColors = true, showInMenu = false;
+static bool enabled = true, useColors = true, showInMenu = false, showRing = true;
 static float updateRate = 0.5f, targetFps = 72, posX = 0, posY = 3.5f, posZ = 8, size = 5;
 static bool dirty = true;
 
@@ -43,7 +50,7 @@ static void SaveCfg() {
     std::error_code ec;
     std::filesystem::create_directories(cfgDir, ec);
     std::ofstream out(cfgFile, std::ios::trunc);
-    out << "enabled " << enabled << "\nuseColors " << useColors << "\nshowInMenu " << showInMenu
+    out << "enabled " << enabled << "\nuseColors " << useColors << "\nshowInMenu " << showInMenu << "\nshowRing " << showRing
         << "\nupdateRate " << updateRate << "\ntargetFps " << targetFps << "\nposX " << posX
         << "\nposY " << posY << "\nposZ " << posZ << "\nsize " << size << '\n';
 }
@@ -55,6 +62,7 @@ static void LoadCfg() {
         if (k == "enabled") enabled = v != 0;
         else if (k == "useColors") useColors = v != 0;
         else if (k == "showInMenu") showInMenu = v != 0;
+        else if (k == "showRing") showRing = v != 0;
         else if (k == "updateRate") updateRate = std::clamp(v, 0.1f, 5.0f);
         else if (k == "targetFps") targetFps = std::clamp(v, 30.0f, 144.0f);
         else if (k == "posX") posX = v;
@@ -67,6 +75,8 @@ static void LoadCfg() {
 // ---- counter ----
 static UnityW<GameObject> screenObject;
 static UnityW<HMUI::CurvedTextMeshPro> text;
+static UnityW<UI::Image> ring;
+static UnityW<Sprite> ringSprite;
 static float accumulated = 0, timeLeft = 0;
 static int frames = 0;
 
@@ -77,6 +87,24 @@ static Color FpsColor(float percentage) {
     return Color(1, 0, 0, 1);
 }
 
+static UnityW<Sprite> MakeRingSprite() {
+    const int n = 128;
+    auto tex = Texture2D::New_ctor(n, n);
+    ArrayW<Color> pixels(n * n);
+    float outer = n / 2.0f - 1, inner = outer * 0.84f;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            float dx = x - (n - 1) / 2.0f, dy = y - (n - 1) / 2.0f;
+            float d = std::sqrt(dx * dx + dy * dy);
+            float a = std::clamp(std::min(outer - d, d - inner) + 0.5f, 0.0f, 1.0f);
+            pixels[y * n + x] = Color(1, 1, 1, a);
+        }
+    }
+    tex->SetPixels(pixels);
+    tex->Apply();
+    return Sprite::Create(tex, Rect(0, 0, n, n), Vector2(0.5f, 0.5f));
+}
+
 static bool Ensure() {
     if (screenObject && text) return true;
     logger.info("Creating FPS counter screen");
@@ -84,6 +112,29 @@ static bool Ensure() {
     if (!screen) { logger.error("FPS counter screen was null"); return false; }
     screenObject = screen->get_gameObject();
     Object::DontDestroyOnLoad(screenObject.ptr());
+
+    // The screen is never clicked. Its pointer raycaster points at menu objects that are
+    // destroyed when a song starts, which is a likely cause of the old random crashes.
+    for (auto raycaster : screenObject->GetComponentsInChildren<VRUIControls::VRGraphicRaycaster*>())
+        if (raycaster) Object::Destroy(raycaster);
+
+    // Ring first so the text draws on top of it
+    if (!ringSprite) ringSprite = MakeRingSprite();
+    auto ringObject = GameObject::New_ctor("FpsRing");
+    ringObject->get_transform()->SetParent(screen->get_transform(), false);
+    ring = ringObject->AddComponent<UI::Image*>();
+    ring->set_sprite(ringSprite.ptr());
+    ring->set_type(UI::Image_Type::Filled);
+    ring->set_fillMethod(UI::Image_FillMethod::Radial360);
+    ring->set_fillOrigin(2);
+    ring->set_fillClockwise(false);
+    ring->set_fillAmount(1.0f);
+    ring->set_raycastTarget(false);
+    for (auto m : Resources::FindObjectsOfTypeAll<Material*>())
+        if (static_cast<std::string>(m->get_name()) == "UINoGlow") { ring->set_material(m); break; }
+    ring->get_rectTransform()->set_sizeDelta(Vector2(28, 28));
+    ring->get_rectTransform()->set_anchoredPosition(Vector2(0, 0));
+
     text = BSML::Lite::CreateText(screen->get_transform(), "", 10.0f, Vector2(0, 0), Vector2(60, 30));
     text->set_alignment(TMPro::TextAlignmentOptions::Center);
     dirty = true;
@@ -94,13 +145,17 @@ static void Tick() {
     std::string scene = static_cast<std::string>(SceneManagement::SceneManager::GetActiveScene().get_name());
     bool inSong = scene == "GameCore";
     bool visible = enabled && (inSong || showInMenu);
-    if (screenObject && screenObject->get_activeSelf() != visible) screenObject->SetActive(visible);
-    if (!visible) return;
+    bool inMenu = scene == "MainMenu";
+    // Only build the screen while in the menu (never while a song is loading)
+    if ((!screenObject || !text) && !inMenu) return;
     if (!Ensure()) return;
+    if (screenObject->get_activeSelf() != visible) screenObject->SetActive(visible);
+    if (!visible) return;
 
     if (dirty) {
         screenObject->get_transform()->set_position(Vector3(posX, posY, posZ));
         text->set_fontSize(size);
+        if (ring) ring->get_gameObject()->SetActive(showRing);
         dirty = false;
     }
 
@@ -115,7 +170,12 @@ static void Tick() {
     char buf[32];
     snprintf(buf, sizeof(buf), "FPS\n%d", (int) fps);
     text->set_text(buf);
-    text->set_color(useColors ? FpsColor(fps / targetFps) : Color(1, 1, 1, 1));
+    Color c = useColors ? FpsColor(fps / targetFps) : Color(1, 1, 1, 1);
+    text->set_color(c);
+    if (ring && showRing) {
+        ring->set_color(c);
+        ring->set_fillAmount(std::clamp(fps / targetFps, 0.0f, 1.0f));
+    }
     timeLeft = updateRate;
     accumulated = 0;
     frames = 0;
@@ -143,6 +203,7 @@ static void SettingsActivated(HMUI::ViewController* self, bool firstActivation, 
     BSML::Lite::CreateToggle(p, "FPS Counter Enabled", enabled, [](bool v) { enabled = v; SaveCfg(); });
     BSML::Lite::CreateToggle(p, "Show In Menu", showInMenu, [](bool v) { showInMenu = v; SaveCfg(); });
     BSML::Lite::CreateToggle(p, "Use FPS Colors", useColors, [](bool v) { useColors = v; SaveCfg(); });
+    BSML::Lite::CreateToggle(p, "Show Ring", showRing, [](bool v) { showRing = v; dirty = true; SaveCfg(); });
     BSML::Lite::CreateSliderSetting(p, "Update Rate (s)", 0.1f, updateRate, 0.1f, 5, [](float v) { updateRate = v; SaveCfg(); });
     BSML::Lite::CreateSliderSetting(p, "Target FPS", 1.0f, targetFps, 30, 144, [](float v) { targetFps = v; SaveCfg(); });
     BSML::Lite::CreateSliderSetting(p, "Size", 1.0f, size, 1, 40, [](float v) { size = v; dirty = true; SaveCfg(); });
@@ -161,7 +222,7 @@ extern "C" __attribute__((visibility("default"))) void late_load() {
     il2cpp_functions::Init();
     custom_types::Register::AutoRegister();
     BSML::Init();
-    BSML::Register::RegisterSettingsMenu("FPS Counter", SettingsActivated, false);
+    BSML::Register::RegisterSettingsMenu("FPS Qounter", SettingsActivated, false);
     INSTALL_HOOK(logger, ControllerUpdate);
     logger.info("FPS Counter ready");
 }
